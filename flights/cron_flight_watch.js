@@ -197,6 +197,57 @@ async function serpSearch(watch, outboundDate, returnDate, apiKey) {
     return body;
 }
 
+// ---------------------------------------------------------------- pinned itinerary
+// A watch with `itinerary` (jsonb) tracks one specific trip instead of the
+// cheapest one, e.g. an open jaw out via London and back direct to another city:
+//   {"return_from": ["DFW"], "return_to": ["FRA"],
+//    "outbound_flights": ["BA 975", "AA 81"], "return_flights": ["AA 70"]}
+// return_from/return_to default to the watch's destinations/origins. It is a
+// multi-city search (type=3) for the outbound leg, then a second call with the
+// pinned outbound's departure_token for the return leg, so each combination
+// costs two credits. The price followed (and step-alerted) is the total for the
+// pinned flights; null when either leg is no longer offered.
+
+const flightNos = f => (f.flights || []).map(l => String(l.flight_number || "").replace(/\s+/g, " ").trim());
+const sameFlights = (f, want) => {
+    const got = flightNos(f);
+    return got.length === want.length && got.every((n, i) => n === want[i]);
+};
+
+async function serpGet(params, apiKey) {
+    const p = new URLSearchParams({ ...params, api_key: apiKey });
+    if (NO_CACHE) p.set("no_cache", "true");
+    const res = await fetch(`https://serpapi.com/search.json?${p}`, { signal: AbortSignal.timeout(90000) });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || body.error) throw new Error(`SerpApi ${res.status}: ${body.error || "unknown error"}`);
+    return body;
+}
+
+/** Returns { body, pinned, calls }: body is the return-leg response (its prices
+ *  are trip totals), pinned the matching return option or null. */
+async function serpItinerary(watch, outboundDate, returnDate, apiKey) {
+    const it = watch.itinerary;
+    const legs = [{ departure_id: watch.origins.join(","), arrival_id: watch.destinations.join(","), date: outboundDate }];
+    if (returnDate) legs.push({
+        departure_id: (it.return_from || watch.destinations).join(","),
+        arrival_id: (it.return_to || watch.origins).join(","),
+        date: returnDate,
+    });
+    const base = {
+        engine: "google_flights", type: "3", multi_city_json: JSON.stringify(legs),
+        stops: stopsParam(watch.max_stops), travel_class: CLASS_PARAM[watch.travel_class] || "1",
+        adults: String(watch.adults || 1), currency: watch.currency || "EUR", hl: "en", gl: "de", show_hidden: "true",
+    };
+    const first = await serpGet(base, apiKey);
+    const outs = [...(first.best_flights || []), ...(first.other_flights || [])];
+    const out = outs.find(f => sameFlights(f, it.outbound_flights || []));
+    if (!out || !returnDate) return { body: first, pinned: returnDate ? null : out || null, calls: 1 };
+    const second = await serpGet({ ...base, departure_token: out.departure_token }, apiKey);
+    const rets = [...(second.best_flights || []), ...(second.other_flights || [])];
+    const pinned = rets.find(f => sameFlights(f, it.return_flights || [])) || null;
+    return { body: second, pinned, calls: 2, outbound: out };
+}
+
 /** Reduce a SerpApi response to the cheapest itinerary plus Google's insights. */
 function summarize(body) {
     const all = [...(body.best_flights || []), ...(body.other_flights || [])]
@@ -358,7 +409,8 @@ async function pushSteps(events, steps, plans) {
     const day = d => new Date(`${d}T00:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
     const pair = c => c.return_date ? `${day(c.outbound_date)} → ${day(c.return_date)}` : day(c.outbound_date);
     const eur = v => v == null ? "none" : `€${v}`;
-    const lines = events.map(e => `${pair(e.combo)}: direct ${eur(e.from)} → ${eur(e.to)}`
+    const kind = w => w.itinerary ? "trip" : "direct";
+    const lines = events.map(e => `${pair(e.combo)}: ${kind(e.w)} ${eur(e.from)} → ${eur(e.to)}`
         + (e.from != null && e.to != null ? ` (${e.to > e.from ? "+" : "−"}€${Math.abs(e.to - e.from)})` : ""));
     const rose = events.filter(e => e.to == null || (e.from != null && e.to > e.from));
     // Pairs are spread over several runs when the budget is tight, so "rose
@@ -376,7 +428,7 @@ async function pushSteps(events, steps, plans) {
         }
     }
     const first = events[0];
-    const title = `✈️ ${first.w.label}: direct ${rose.length ? "up" : "down"} — ${pair(first.combo)} ${eur(first.to)}`
+    const title = `✈️ ${first.w.label}: ${kind(first.w)} ${rose.length ? "up" : "down"} — ${pair(first.combo)} ${eur(first.to)}`
         + (events.length > 1 ? ` (+${events.length - 1} more)` : "");
     toolJson(await callTool("notify_push", {
         provider: "pushover", category: NOTIFY_CATEGORY, title, body: lines.join("\n"),
@@ -464,6 +516,8 @@ async function main() {
         });
         stalest.take++; remaining--;
     }
+    // A pinned itinerary costs two credits per combination.
+    for (const p of active) if (p.watch.itinerary && p.take > 1) p.take = Math.floor(p.take / 2);
 
     // 5. Search, record, evaluate.
     let searches = 0, inserted = 0, alerts = 0, failures = 0;
@@ -473,15 +527,21 @@ async function main() {
         const w = p.watch;
         for (const combo of p.ranked.slice(0, p.take)) {
             const when = combo.return_date ? `${combo.outbound_date}→${combo.return_date}` : combo.outbound_date;
-            let body, summary;
+            let body, summary, pin = null;
             // Try the account with the most share left; if it errors, retire it
             // for this run and try the next one.
             for (let acct = pickAccount(accounts); acct; acct = pickAccount(accounts)) {
                 try {
-                    body = await serpSearch(w, combo.outbound_date, combo.return_date, acct.key);
-                    acct.used++;
-                    searches++;
-                    state.used++;
+                    let calls = 1;
+                    if (w.itinerary) {
+                        pin = await serpItinerary(w, combo.outbound_date, combo.return_date, acct.key);
+                        body = pin.body; calls = pin.calls;
+                    } else {
+                        body = await serpSearch(w, combo.outbound_date, combo.return_date, acct.key);
+                    }
+                    acct.used += calls;
+                    searches += calls;
+                    state.used += calls;
                     saveState(state);
                     break;
                 } catch (err) {
@@ -494,14 +554,28 @@ async function main() {
                 log(`#${w.id} ${when}: no usable SerpApi account left`);
                 continue;
             }
-            if (STEP_ALERT && !DRY_RUN) noteStep(steps, stepEvents, w, combo, cheapestDirect(body));
+            const pinnedPrice = pin?.pinned && Number.isFinite(Number(pin.pinned.price)) ? Number(pin.pinned.price) : null;
+            if (STEP_ALERT && !DRY_RUN) noteStep(steps, stepEvents, w, combo, w.itinerary ? pinnedPrice : cheapestDirect(body));
             summary = summarize(body);
+            if (w.itinerary && summary) {
+                // Record the pinned trip, not the cheapest alternative return.
+                const legs = [...(pin.outbound?.flights || []), ...(pin.pinned?.flights || [])];
+                Object.assign(summary, {
+                    price: pinnedPrice,
+                    origin: legs[0]?.departure_airport?.id || summary.origin,
+                    destination: pin.outbound?.flights?.at(-1)?.arrival_airport?.id || summary.destination,
+                    airlines: [...new Set(legs.map(l => l.airline).filter(Boolean))].join(" + ") || summary.airlines,
+                    stops: Math.max(0, (pin.outbound?.flights?.length || 1) - 1),
+                    duration_min: pin.outbound?.total_duration ?? summary.duration_min,
+                });
+                if (pinnedPrice == null) log(`#${w.id} ${when}: pinned itinerary not offered (${pin.outbound ? "return" : "outbound"} leg missing)`);
+            }
             if (!summary) {
                 log(`#${w.id} ${when}: no priced itineraries returned`);
                 if (!DRY_RUN) await recordCheck(w, combo, null, body, []);
                 continue;
             }
-            const reasons = alertReasons(w, summary, p.history, now);
+            const reasons = summary.price == null ? [] : alertReasons(w, summary, p.history, now);
             log(`#${w.id} ${when}: ${summary.price} ${w.currency} ${summary.origin}→${summary.destination} ${summary.airlines} ${summary.stops} stop(s) ${summary.duration_min}min`
                 + (summary.typical_low != null ? ` typical ${summary.typical_low}–${summary.typical_high} (${summary.price_level})` : "")
                 + (reasons.length ? ` ⚑ ${reasons.join("; ")}` : ""));
