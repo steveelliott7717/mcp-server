@@ -101,7 +101,8 @@ const PICK_CHEAPEST = `return (async()=>{
   for (let i = 0; i < 90; i++) {
     rows = [...document.querySelectorAll('tr')].filter(r => price(r.innerText) != null && /\\d{1,2}:\\d{2}\\s?[AP]M/.test(r.innerText));
     if (rows.length) break;
-    if (/no (flights|results)|could not find/i.test(document.body.innerText)) return { error: 'no results' };
+    const hit = document.body.innerText.match(/[^\\n]*(no (flights|results)|could not find)[^\\n]*/i);
+    if (hit) return { error: 'no results', page: hit[0].slice(0, 300), url: location.href, text: document.body.innerText.slice(0, 1500) };
     await new Promise(r => setTimeout(r, 1000));
   }
   if (!rows.length) return { error: 'results did not load', spinner: !!document.querySelector('mat-spinner') };
@@ -142,10 +143,12 @@ async function matrixSearch({ origin, destination, outbound, ret, stops, currenc
         { op: "goto", url: "https://matrix.itasoftware.com/search", wait_until: "domcontentloaded", timeout_ms: 45000 },
         { op: "click", selector: "(//input[@placeholder='Add airport'])[1]", timeout_ms: 30000 },
         { op: "type", selector: "(//input[@placeholder='Add airport'])[1]", text: origin },
-        { op: "click", selector: "mat-option >> nth=0", timeout_ms: 8000 },
+        // Click the suggestion for this code, not just the first option: the
+        // previous field's list can still be on screen (it once gave "Frankfurt to Frankfurt").
+        { op: "click", selector: `mat-option:has-text('${origin}')`, timeout_ms: 15000 },
         { op: "click", selector: "(//input[@placeholder='Add airport'])[2]" },
         { op: "type", selector: "(//input[@placeholder='Add airport'])[2]", text: destination },
-        { op: "click", selector: "mat-option >> nth=0", timeout_ms: 8000 },
+        { op: "click", selector: `mat-option:has-text('${destination}')`, timeout_ms: 15000 },
         { op: "fill", selector: "input[placeholder='Start date']", value: mdy(outbound) },
         { op: "fill", selector: "input[placeholder='End date']", value: mdy(ret) },
     ];
@@ -158,7 +161,7 @@ async function matrixSearch({ origin, destination, outbound, ret, stops, currenc
         { op: "click", selector: `mat-option:has-text('${currency}')`, timeout_ms: 8000 },
         { op: "click", selector: "input[formcontrolname='salesCity']" },
         { op: "type", selector: "input[formcontrolname='salesCity']", text: salesCity },
-        { op: "click", selector: "mat-option >> nth=0", timeout_ms: 8000 },
+        { op: "click", selector: `mat-option:has-text('${salesCity}')`, timeout_ms: 15000 },
         { op: "click", selector: "button:has-text('Search') >> nth=-1" },
         { op: "evaluate", script: PICK_CHEAPEST },
         { op: "evaluate", script: READ_ITINERARY },
@@ -169,7 +172,10 @@ async function matrixSearch({ origin, destination, outbound, ret, stops, currenc
     }), "browser_flow");
     const evals = (out.results || []).filter(r => r.op === "evaluate").map(r => r.result);
     const [pick, itin, rules] = evals;
-    if (!pick || pick.error) throw new Error(`search: ${pick?.error || "no result"}${pick?.spinner ? " (spinner still running)" : ""}`);
+    if (!pick || pick.error) {
+        if (process.env.MATRIX_DEBUG) console.error(JSON.stringify(pick, null, 1));
+        throw new Error(`search: ${pick?.error || "no result"}${pick?.spinner ? " (spinner still running)" : ""}${pick?.page ? ` — page says: "${pick.page}"` : ""}`);
+    }
     if (!itin?.text || !/Fare for \d+ adult/.test(itin.text)) throw new Error("itinerary details did not load");
     return { pick, itinerary: parseItinerary(itin.text), rules: rules?.categories || null, rules_error: rules?.error || null };
 }
@@ -273,6 +279,7 @@ async function main() {
                     res = await matrixSearch(args);
                 }
                 Object.assign(row, res.itinerary, { rules: res.rules ? { categories: res.rules } : null });
+                if (process.env.MATRIX_DEBUG) console.error(JSON.stringify({ itinerary: res.itinerary, rules: res.rules }, null, 1));
                 log(`#${w.id} ${when}: €${row.total} ${row.flights || row.carriers} | ${fareLabel(row)} | base €${row.base_fare} YQ ${row.yq} YR ${row.yr} tax €${row.taxes}`
                     + ` | ${res.pick.listed} listed | ${Math.round((Date.now() - t0) / 1000)} s` + (res.rules_error ? ` | rules: ${res.rules_error}` : ""));
             } catch (err) {
