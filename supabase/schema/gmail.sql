@@ -15,6 +15,8 @@ CREATE TABLE gmail.all_emails (
   id              uuid        NOT NULL DEFAULT gen_random_uuid(),
   message_id      text        NOT NULL,
   thread_id       text        NOT NULL,
+  rfc_message_id  text,           -- RFC 5322 Message-ID, no brackets; set by trigger from raw_payload
+                                  -- (message_id is Gmail's internal ID; join in_reply_to to this)
 
   -- Headers
   from_email      text,
@@ -81,6 +83,7 @@ CREATE TABLE gmail.all_emails (
 
 -- Core lookup indexes
 CREATE INDEX idx_all_emails_thread_id    ON gmail.all_emails USING btree (thread_id);
+CREATE INDEX idx_all_emails_rfc_message_id ON gmail.all_emails USING btree (rfc_message_id);
 CREATE INDEX idx_all_emails_from_email   ON gmail.all_emails USING btree (from_email);
 CREATE INDEX idx_all_emails_gmail_date   ON gmail.all_emails USING btree (gmail_date DESC);
 CREATE INDEX idx_all_emails_message_type ON gmail.all_emails USING btree (message_type);
@@ -123,6 +126,29 @@ CREATE OR REPLACE FUNCTION gmail.set_updated_at()
 RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   NEW.updated_at := now();
+  RETURN NEW;
+END;
+$$;
+
+-- -----------------------------------------------------------------------------
+-- gmail.set_rfc_message_id()
+--
+-- BEFORE INSERT OR UPDATE trigger: copies the Message-ID header out of
+-- raw_payload into rfc_message_id (angle brackets stripped). Header casing
+-- varies (Message-ID / Message-Id), so the match is case-insensitive.
+-- Added 2026-11-26 (supabase/migrations/2026-11-26_all_emails_rfc_message_id.sql).
+-- -----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION gmail.set_rfc_message_id()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.raw_payload IS NOT NULL THEN
+    NEW.rfc_message_id := NULLIF(btrim(
+      jsonb_path_query_first(
+        NEW.raw_payload,
+        '$.payload.headers[*] ? (@.name like_regex "^message-id$" flag "i").value'
+      ) #>> '{}',
+      '<> '), '');
+  END IF;
   RETURN NEW;
 END;
 $$;
@@ -276,6 +302,10 @@ $$;
 -- =============================================================================
 -- TRIGGERS
 -- =============================================================================
+
+CREATE TRIGGER trg_all_emails_rfc_message_id
+  BEFORE INSERT OR UPDATE ON gmail.all_emails
+  FOR EACH ROW EXECUTE FUNCTION gmail.set_rfc_message_id();
 
 CREATE TRIGGER set_email_content
   BEFORE INSERT OR UPDATE ON gmail.all_emails
