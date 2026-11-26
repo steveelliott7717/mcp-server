@@ -454,6 +454,7 @@ export async function ingestGmailMessages() {
                                     runId,
                                     messageId: id,
                                     threadId,
+                                    rfcMessageId: (headers["message-id"] || "").replace(/[<>]/g, "").trim() || null,
                                     subject,
                                     to: headers["to"] || "",
                                     from: headers["from"] || "",
@@ -567,6 +568,7 @@ export async function ingestGmailMessages() {
                                 runId,
                                 messageId: id,
                                 threadId,
+                                rfcMessageId: (headers["message-id"] || "").replace(/[<>]/g, "").trim() || null,
                                 subject,
                                 to: headers["to"] || "",
                                 from: headers["from"] || "",
@@ -657,6 +659,7 @@ export async function ingestGmailMessages() {
 async function createFollowupEvent({
     runId,
     messageId,
+    rfcMessageId,
     threadId,
     subject,
     to,
@@ -687,7 +690,7 @@ Subject: ${subject}
 
 **Thread Information**
 Thread ID: ${threadId}
-Message ID: ${messageId}
+Message ID: ${messageId}${rfcMessageId ? `\nRFC Message-ID: <${rfcMessageId}>` : ''}
 Tracking Tag: ${trackingTag || 'none'}
 
 **Reply Instructions for GPT**
@@ -698,10 +701,9 @@ To send a follow-up in this thread, use:
   "name": "send_email",
   "arguments": {
     "to": "${to}",
-    "subject": "Re: ${subject}",
     "body": "[Your follow-up message here]",
     "thread_id": "${threadId}",
-    "in_reply_to": "${messageId}",
+    "in_reply_to": "${rfcMessageId || messageId}",
     "sender_template": "${senderTemplate}",
     "signature_template": "${signatureTemplate}",
     "track": true,

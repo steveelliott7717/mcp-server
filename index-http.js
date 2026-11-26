@@ -2510,7 +2510,7 @@ function toolsPayload(){
                   },
                   subject: {
                       type: 'string',
-                      description: 'Email subject line'
+                      description: 'Email subject line. Required for new emails; omit on replies (thread_id set) to get "Re: <parent subject>"'
                   },
                   body: {
                       type: 'string',
@@ -2542,11 +2542,11 @@ function toolsPayload(){
                   },
                   thread_id: {
                       type: 'string',
-                      description: 'Gmail thread ID for replies'
+                      description: 'Gmail thread ID for replies; the server resolves the parent message and sets In-Reply-To/References'
                   },
                   in_reply_to: {
                       type: 'string',
-                      description: 'Message ID being replied to'
+                      description: 'Optional parent: the RFC Message-ID or the Gmail message ID (either works). Omit to reply to the newest received message in the thread'
                   },
 
                   // ✅ NEW SIGNATURE PARAMETERS
@@ -2584,7 +2584,7 @@ function toolsPayload(){
                   }
 
               },
-              required: ['subject', 'body']  // ← Note: 'to' removed from required (drafts don't need it)
+              required: ['body']  // ← Note: 'to' removed from required (drafts don't need it)
           }
       },
 
@@ -2640,6 +2640,7 @@ function toolsPayload(){
         paginate:{type:'boolean'},
         destination:{type:'string', enum:['none','github','supabase_storage','supabase_table']},
         destination_opts:{type:'object'}, destination_chain:{type:'array'},
+        allow_unthreaded:{type:'boolean', description:'Gmail sends only: bypass the reply-threading guard (default false)'},
         ua_pool:{type:'array', items:{type:'string'}},
         lang_pool:{type:'array', items:{type:'string'}},
         trace:{type:'boolean'}
@@ -4035,6 +4036,177 @@ async function tool_facebook_messages(args) {
 }
 // 🔧 FIX: HTML formatting now works correctly with attachments
 //////////////////////////////
+// --- Reply threading ---------------------------------------------------------
+// Gmail's internal message IDs (e.g. 1a217f863d2820ad) mean nothing to the
+// recipient's mailbox; In-Reply-To/References must carry the RFC 5322
+// Message-ID header of the parent, or Gmail recipients see a new conversation.
+const REFERENCES_TAIL = 15; // References = first ID + last 15
+
+function stripAngles(id) {
+    return String(id || "").trim().replace(/^<+/, "").replace(/>+$/, "").trim();
+}
+
+function headerOf(msg, name) {
+    const h = (msg?.payload?.headers || []).find(x => x.name.toLowerCase() === name.toLowerCase());
+    return h ? h.value : null;
+}
+
+function buildReferences(parentReferences, parentMsgId) {
+    const ids = [];
+    for (const raw of String(parentReferences || "").split(/\s+/)) {
+        const id = stripAngles(raw);
+        if (id && !ids.includes(id)) ids.push(id);
+    }
+    if (!ids.includes(parentMsgId)) ids.push(parentMsgId);
+    const capped = ids.length > REFERENCES_TAIL + 1
+        ? [ids[0], ...ids.slice(-REFERENCES_TAIL)]
+        : ids;
+    return capped.map(id => `<${id}>`).join(" ");
+}
+
+async function gmailGetJson(accessToken, path) {
+    const res = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/${path}`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(`Gmail ${res.status} on ${path.split("?")[0]}: ${json?.error?.message || "unknown error"}`);
+    return json;
+}
+
+/**
+ * Resolve the parent message of a reply.
+ * Returns { status: "ok", parent_rfc_id, parent_gmail_id, inReplyTo, references, parentSubject, source }
+ *      or { status: "degraded", reason }.
+ */
+async function resolveReplyThreading(accessToken, threadId, inReplyToArg) {
+    const META = "format=metadata&metadataHeaders=Message-ID&metadataHeaders=References&metadataHeaders=Subject";
+    const ok = (msg, rfcId, source) => {
+        const id = stripAngles(rfcId);
+        return {
+            status: "ok",
+            source,
+            parent_rfc_id: id,
+            parent_gmail_id: msg?.id || null,
+            inReplyTo: `<${id}>`,
+            references: buildReferences(msg ? headerOf(msg, "References") : null, id),
+            parentSubject: msg ? headerOf(msg, "Subject") : null,
+        };
+    };
+
+    try {
+        const arg = inReplyToArg ? stripAngles(inReplyToArg) : null;
+        let thread = null;
+        const loadThread = async () => {
+            if (!thread) thread = await gmailGetJson(accessToken, `threads/${encodeURIComponent(threadId)}?${META}`);
+            return thread;
+        };
+
+        // 1) Caller passed a real Message-ID: use it, and find it in the thread for References/Subject.
+        if (arg && arg.includes("@")) {
+            let match = null;
+            try {
+                match = ((await loadThread()).messages || [])
+                    .find(m => stripAngles(headerOf(m, "Message-ID")) === arg) || null;
+            } catch (e) {
+                console.warn(`[send_email] threading: thread lookup failed (${e.message}); using passed Message-ID alone`);
+            }
+            return ok(match, arg, match ? "message_id_arg" : "message_id_arg_not_in_thread");
+        }
+
+        // 2) Caller passed a Gmail internal ID: look up its real Message-ID.
+        if (arg) {
+            const msg = await gmailGetJson(accessToken, `messages/${encodeURIComponent(arg)}?${META}`);
+            const rfc = headerOf(msg, "Message-ID");
+            if (!rfc) return { status: "degraded", reason: `message ${arg} has no Message-ID header` };
+            if (msg.threadId && msg.threadId !== threadId) {
+                console.warn(`[send_email] threading: in_reply_to ${arg} belongs to thread ${msg.threadId}, not ${threadId}`);
+            }
+            return ok(msg, rfc, "gmail_id_lookup");
+        }
+
+        // 3) No in_reply_to: newest received message, else newest sent.
+        const msgs = ((await loadThread()).messages || [])
+            .filter(m => !(m.labelIds || []).includes("DRAFT") && headerOf(m, "Message-ID"))
+            .sort((a, b) => Number(a.internalDate || 0) - Number(b.internalDate || 0));
+        const received = msgs.filter(m => !(m.labelIds || []).includes("SENT"));
+        const parent = received[received.length - 1] || msgs[msgs.length - 1];
+        if (!parent) return { status: "degraded", reason: `no message with a Message-ID in thread ${threadId}` };
+        return ok(parent, headerOf(parent, "Message-ID"),
+            received.length ? "newest_received" : "newest_sent_fallback");
+    } catch (e) {
+        return { status: "degraded", reason: e.message };
+    }
+}
+
+// --- Send guard (used by http_fetch) ----------------------------------------
+// Matches only POSTs to Gmail's send endpoints; every other request is untouched.
+const GMAIL_SEND_PATH_RE = /^(\/upload)?\/gmail\/v1\/users\/me\/(drafts\/send|messages\/send)$/;
+
+function isGmailSendRequest(u, method) {
+    return u.hostname === "gmail.googleapis.com"
+        && String(method || "GET").toUpperCase() === "POST"
+        && GMAIL_SEND_PATH_RE.test(u.pathname);
+}
+
+function parseMimeHeaders(mime) {
+    const head = String(mime).split(/\r?\n\r?\n/)[0].replace(/\r?\n[ \t]+/g, " ");
+    const out = {};
+    for (const line of head.split(/\r?\n/)) {
+        const i = line.indexOf(":");
+        if (i > 0) out[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+    }
+    return out;
+}
+
+/**
+ * Decide whether a Gmail send is a reply with valid threading headers.
+ * Returns { ok: true, reason } or { ok: false, reason }. Any lookup failure → ok: false.
+ */
+async function checkReplyThreading(pathname, body, accessToken) {
+    try {
+        let parsed = body;
+        if (typeof body === "string") {
+            try { parsed = JSON.parse(body); } catch { parsed = { __rawMime: body }; } // upload form sends raw RFC 822
+        }
+        parsed = parsed || {};
+
+        let threadId = null;
+        let inReplyTo = null;
+        let excludeDraftMsgId = null;
+
+        if (pathname.endsWith("/drafts/send")) {
+            const draftId = parsed.id;
+            if (!draftId) return { ok: false, reason: "drafts/send body has no draft id" };
+            const d = await gmailGetJson(accessToken,
+                `drafts/${encodeURIComponent(draftId)}?format=metadata&metadataHeaders=In-Reply-To`);
+            threadId = d.message?.threadId || null;
+            inReplyTo = headerOf(d.message, "In-Reply-To");
+            excludeDraftMsgId = d.message?.id || null;
+        } else {
+            const raw = parsed.__rawMime
+                ?? (parsed.raw ? Buffer.from(String(parsed.raw).replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8") : "");
+            inReplyTo = parseMimeHeaders(raw)["in-reply-to"] || null;
+            threadId = parsed.threadId || null;
+        }
+
+        // Reply = thread already holds a non-draft message (a new email's thread holds only itself).
+        let isReply = false;
+        if (threadId) {
+            const t = await gmailGetJson(accessToken, `threads/${encodeURIComponent(threadId)}?format=minimal`);
+            isReply = (t.messages || []).some(m => m.id !== excludeDraftMsgId && !(m.labelIds || []).includes("DRAFT"));
+        }
+        if (!isReply && !inReplyTo) return { ok: true, reason: "new message, not a reply" };
+
+        if (!inReplyTo) return { ok: false, reason: `reply in thread ${threadId} has no In-Reply-To header` };
+        const id = stripAngles(inReplyTo);
+        if (!id.includes("@")) return { ok: false, reason: `In-Reply-To ${inReplyTo} is a Gmail internal ID, not a Message-ID` };
+        if (/^<{2,}|>{2,}$/.test(inReplyTo.trim())) return { ok: false, reason: `In-Reply-To ${inReplyTo} has doubled angle brackets` };
+        return { ok: true, reason: "reply with valid In-Reply-To" };
+    } catch (e) {
+        return { ok: false, reason: `threading check failed: ${e.message}` };
+    }
+}
+
 async function tool_send_email(args) {
     const {
         to,
@@ -4084,7 +4256,7 @@ async function tool_send_email(args) {
 
     // ✅ Validate input based on mode
     if (
-        ((mode === "send" && (!to || !subject || !body)) ||
+        ((mode === "send" && (!to || (!subject && !(args.thread_id || args.threadId)) || !body)) ||
             (mode === "draft" && !subject && !body))
     ) {
         throw new Error("Missing required fields: subject, body (and to if sending)");
@@ -4099,6 +4271,23 @@ async function tool_send_email(args) {
     const tokenData = JSON.parse(fs.readFileSync(tokenFile, "utf8"));
     const accessToken = tokenData.access_token || tokenData.token;
     if (!accessToken) throw new Error("No access_token in Gmail token file");
+
+    // --- Reply threading: resolve the parent's real Message-ID ---
+    const threadIdArg = args.thread_id || args.threadId || null;
+    const inReplyToArg = args.in_reply_to || args.inReplyTo || null;
+    let threading = { status: "none" };
+    if (threadIdArg) {
+        threading = await resolveReplyThreading(accessToken, threadIdArg, inReplyToArg);
+        if (threading.status === "degraded") {
+            if (mode === "send") {
+                throw new Error(`Refusing to send unthreaded reply in thread ${threadIdArg}: ${threading.reason}. ` +
+                    `Pass in_reply_to as the parent's Message-ID header, or create a draft.`);
+            }
+            console.warn(`[send_email] ⚠️ threading degraded (draft created without reply headers): ${threading.reason}`);
+        } else {
+            console.log(`[send_email] threading: In-Reply-To ${threading.inReplyTo} (${threading.source})`);
+        }
+    }
 
     // --- Build unique tag ---
     const tag = "REQ-" + Math.random().toString(36).slice(2, 8).toUpperCase();
@@ -4236,6 +4425,10 @@ Steve Elliott
         bodyArg = decodeHtmlEntities(bodyArg);
     }
     let subjectArg = subject;
+    if (!subjectArg && threading.status === "ok" && threading.parentSubject) {
+        const ps = threading.parentSubject.trim();
+        subjectArg = /^re\s*:/i.test(ps) ? ps : `Re: ${ps}`;
+    }
     if (typeof subjectArg === 'string' && /&(lt|gt|amp|quot|apos|nbsp|mdash|ndash|#\d+|#x[0-9a-f]+);/i.test(subjectArg)) {
         console.warn('[send_email] ⚠️ subject contains HTML entities — decoding');
         subjectArg = decodeHtmlEntities(subjectArg);
@@ -4303,9 +4496,6 @@ Steve Elliott
 
 
 
-    // --- Thread + reply association ---
-    const threadIdArg = args.thread_id || args.threadId || null;
-    const inReplyTo = args.in_reply_to || args.inReplyTo || null;
 
     // --- Process attachments ---
     const processedAttachments = [];
@@ -4377,9 +4567,9 @@ Steve Elliott
     }
 
     // Add reply headers if in reply mode
-    if (threadIdArg && inReplyTo) {
-        mimeLines.push(`In-Reply-To: <${inReplyTo}>`);
-        mimeLines.push(`References: <${inReplyTo}>`);
+    if (threading.status === "ok") {
+        mimeLines.push(`In-Reply-To: ${threading.inReplyTo}`);
+        mimeLines.push(`References: ${threading.references}`);
     }
 
     if (hasAttachments) {
@@ -4546,6 +4736,12 @@ Steve Elliott
         message_id: messageId,
         draft_id: draftId, // Only set for drafts
         thread_id: threadId,
+        threading: threading.status,
+        ...(threading.status === "ok" ? {
+            in_reply_to: threading.inReplyTo,
+            threading_source: threading.source,
+        } : {}),
+        ...(threading.status === "degraded" ? { threading_reason: threading.reason } : {}),
         tag: shouldTrack ? tag : null,
         to,
         cc: cc || null,                          
@@ -5076,6 +5272,19 @@ async function tool_http_fetch(args){
   }
   const token = isOwnSupabaseHost ? undefined : FETCH_HOST_TOKENS[u.hostname];
   if (token && !h['Authorization']) h['Authorization'] = token;
+
+  // Gmail send guard: refuse replies without a real In-Reply-To. Non-send requests skip this.
+  if (isGmailSendRequest(u, method) && args.allow_unthreaded !== true) {
+    const auth = String(h['Authorization'] || h['authorization'] || '').replace(/^Bearer\s+/i, '');
+    const verdict = await checkReplyThreading(u.pathname, body, auth);
+    if (!verdict.ok) {
+      console.warn(`[http_fetch] ⛔ Gmail send blocked: ${verdict.reason}`);
+      throw new Error(`Refusing to send unthreaded reply (${verdict.reason}). ` +
+        `Recreate the draft with send_email + thread_id (it resolves the real Message-ID), ` +
+        `or pass allow_unthreaded: true to send anyway.`);
+    }
+    console.log(`[http_fetch] Gmail send guard passed: ${verdict.reason}`);
+  }
 
   let reqBody;
   if (body !== undefined) {
