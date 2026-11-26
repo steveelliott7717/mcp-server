@@ -255,14 +255,19 @@ export async function ingestGmailMessages() {
             const id = msg.id;
             const existingStub = existingMap.get(id);
 
+            // Single-part text/html emails are stored in body_text with body_html NULL,
+            // so "has a body" must accept either; checking body_html alone re-fetched
+            // and re-upserted those every run for as long as they sat in the window.
+            const hasStoredBody = !!(existingStub && (existingStub.body_html || existingStub.body_text));
+
             // Fully processed — skip entirely
-            if (existingStub && existingStub.source === "gmail_api" && existingStub.body_html && existingStub.embedding) {
+            if (existingStub && existingStub.source === "gmail_api" && hasStoredBody && existingStub.embedding) {
                 skipped++;
                 continue;
             }
 
             // Ingested but missing embedding — backfill only, no re-upsert
-            if (existingStub && existingStub.source === "gmail_api" && existingStub.body_html && !existingStub.embedding) {
+            if (existingStub && existingStub.source === "gmail_api" && hasStoredBody && !existingStub.embedding) {
                 if (existingStub.id) {
                     await embedEmail(runId, existingStub.id, existingStub.subject || '', {
                         text: existingStub.body_text || '',

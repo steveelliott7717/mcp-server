@@ -110,6 +110,32 @@ CREATE UNIQUE INDEX idx_all_emails_message_id_unique ON gmail.all_emails
   USING btree (message_id);
 
 -- =============================================================================
+-- TABLE: gmail.sync_logs
+-- One row per cron_gmail_ingest.js run (logSync). Pruned after 30 days by the
+-- gmail_sync_logs_prune pg_cron job (supabase/crons.sql).
+-- Added 2026-11-26 (supabase/migrations/2026-11-26_gmail_sync_logs.sql).
+-- =============================================================================
+
+CREATE TABLE gmail.sync_logs (
+  id              bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  run_id          text        NOT NULL,
+  run_started_at  timestamptz NOT NULL,
+  completed_at    timestamptz,
+  inserted        integer,
+  skipped         integer,
+  errors          integer,
+  total           integer,
+  error_message   text,
+  created_at      timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX idx_sync_logs_run_started_at ON gmail.sync_logs USING btree (run_started_at DESC);
+CREATE INDEX idx_sync_logs_errors ON gmail.sync_logs USING btree (run_started_at DESC)
+  WHERE errors > 0 OR error_message IS NOT NULL;
+
+GRANT SELECT, INSERT, DELETE ON gmail.sync_logs TO service_role;
+
+-- =============================================================================
 -- FUNCTIONS
 -- =============================================================================
 

@@ -118,3 +118,16 @@ SELECT public.f_schedule_from_cron_jobs(
   '0 3 * * 0',
   'UPDATE util.schema_summaries SET schema_summary = NULL;'
 );
+
+
+-- =============================================================================
+-- GMAIL
+-- =============================================================================
+
+-- Prune ingest run logs older than 30 days. cron_gmail_ingest.js writes one
+-- row per run (every minute), ~1,440 rows a day.
+SELECT public.f_schedule_from_cron_jobs(
+  'gmail_sync_logs_prune',
+  '30 3 * * *',
+  'DELETE FROM gmail.sync_logs WHERE run_started_at < now() - interval ''30 days'';'
+);
