@@ -279,7 +279,9 @@ serve(async (req: Request) => {
       push_body: r.push_body ?? null,
       gmail_date: r.gmail_date ?? null,
       message_type: r.message_type ?? null,
-      body_text: r.body_text ?? null,
+      // HTML-only emails have no body_text; fall back to the cleaned content column
+      // (tags/styles stripped by the set_email_content trigger, subject prepended).
+      body_text: r.body_text ?? r.content ?? null,
       similarity: r.cosine_similarity ?? r.similarity ?? null,
       hybrid_score: r.hybrid_score ?? null,
       rerank_score: r.rerank_score ?? null,

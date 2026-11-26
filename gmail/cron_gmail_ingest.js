@@ -16,7 +16,7 @@ const QUOTA_FLAG = '/tmp/openai_quota_exceeded';
 /* -------------------------------------------------------------------------- */
 
 /** Parse MCP tool response safely */
-function parseToolResponse(res) {
+export function parseToolResponse(res) {
     const content = res?.content?.[0] || res?.result?.content?.[0];
     if (!content) return null;
 
@@ -306,7 +306,13 @@ export async function ingestGmailMessages() {
                 const date = headers["date"] || new Date().toISOString();
                 const body = { text: "", html: "" };
                 if (data.payload?.parts) extractParts(data.payload.parts, body);
-                else if (data.payload?.body?.data) body.text = decodeBase64(data.payload.body.data);
+                else if (data.payload?.body?.data) {
+                    // Single-part message: file the body by its type. HTML-only mail (everything
+                    // send_email sends, most templated mail) used to land in body_text as raw HTML.
+                    const single = decodeBase64(data.payload.body.data);
+                    if (data.payload.mimeType === "text/html") body.html = single;
+                    else body.text = single;
+                }
 
                 const inReplyToRaw = headers["in-reply-to"] || null;
                 const inReplyTo = inReplyToRaw ? inReplyToRaw.replace(/[<>]/g, "").trim() : null;
@@ -757,7 +763,23 @@ ${bodyText.substring(0, 500)}${bodyText.length > 500 ? '...' : ''}
 /* -------------------------------------------------------------------------- */
 /* 🧠 Helper: Embed Email                                                     */
 /* -------------------------------------------------------------------------- */
-async function embedEmail(runId, dbId, subject, body) {
+/** HTML → plain text for embedding: drops <style>/<script> blocks and comments
+ *  (whose text survives plain tag-stripping), then tags and common entities. */
+export function htmlToText(html) {
+    if (!html) return "";
+    return String(html)
+        .replace(/<(script|style|head)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
+        .replace(/<!--[\s\S]*?-->/g, " ")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/&nbsp;|&#160;/gi, " ")
+        .replace(/&amp;/gi, "&").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">")
+        .replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'")
+        .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+export async function embedEmail(runId, dbId, subject, body) {
     function cleanEmailText(text = "") {
         return text
             .replace(/\r?\n/g, " ")
@@ -769,7 +791,7 @@ async function embedEmail(runId, dbId, subject, body) {
             .trim();
     }
 
-    const rawText = [subject, body.text || body.html?.replace(/<[^>]+>/g, "")]
+    const rawText = [subject, body.text || htmlToText(body.html)]
         .filter(Boolean)
         .join(" — ");
 
